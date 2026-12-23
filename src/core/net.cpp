@@ -5,20 +5,22 @@
 #ifdef _WIN32
     #include <winsock2.h>
     #include <ws2tcpip.h>
+    #include <mstcpip.h>
 #endif
 
 namespace admission_fabric {
 
 #ifdef _WIN32
 
-static bool g_winsock_init = false;
 static Status init_winsock_once() {
-    if (g_winsock_init) return Status::success();
-    WSADATA d;
-    int rc = WSAStartup(MAKEWORD(2, 2), &d);
+    static const int rc = [] { WSADATA d; return WSAStartup(MAKEWORD(2, 2), &d); }();
     if (rc != 0) return Status::failure(ErrorCode::SocketError, "WSAStartup failed");
-    g_winsock_init = true;
     return Status::success();
+}
+
+// An address that cannot be read is an error, never "any address".
+static bool parse_host(const std::string& host, in_addr& out) {
+    return InetPtonA(AF_INET, host == "localhost" ? "127.0.0.1" : host.c_str(), &out) == 1;
 }
 
 Status NetSocket::ensure_winsock() { return init_winsock_once(); }
@@ -65,7 +67,10 @@ Status NetSocket::connect(const std::string& host, std::uint16_t port) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    InetPtonA(AF_INET, host.c_str(), &addr.sin_addr);
+    if (!parse_host(host, addr.sin_addr)) {
+        closesocket(s);
+        return Status::failure(ErrorCode::InvalidArgument, "not an IPv4 address: " + host);
+    }
     if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
         int err = WSAGetLastError();
         closesocket(s);
@@ -80,13 +85,17 @@ Status NetSocket::bind_listen(const std::string& host, std::uint16_t port) {
     if (!w.ok()) return w;
     SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return Status::failure(ErrorCode::SocketError, "socket create failed");
+    // No second process may take over the port while it is in use.
     int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&one), sizeof(one));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     if (host.empty()) addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    else InetPtonA(AF_INET, host.c_str(), &addr.sin_addr);
+    else if (!parse_host(host, addr.sin_addr)) {
+        closesocket(s);
+        return Status::failure(ErrorCode::InvalidArgument, "not an IPv4 address: " + host);
+    }
     if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
         int err = WSAGetLastError();
         closesocket(s);
@@ -97,6 +106,9 @@ Status NetSocket::bind_listen(const std::string& host, std::uint16_t port) {
         closesocket(s);
         return Status::failure(ErrorCode::SocketError, "listen failed (" + std::to_string(err) + ")");
     }
+    // A connection may be gone again between the wait and the accept.
+    u_long nonblocking = 1;
+    ioctlsocket(s, FIONBIO, &nonblocking);
     set_socket(static_cast<std::uintptr_t>(s));
     listener_ = true;
     return Status::success();
@@ -106,11 +118,30 @@ Status NetSocket::accept(NetSocket& out) const {
     SOCKET s = static_cast<SOCKET>(reinterpret_cast<std::uintptr_t>(sock_));
     SOCKET c = ::accept(s, nullptr, nullptr);
     if (c == INVALID_SOCKET) return Status::failure(ErrorCode::SocketError, "accept failed");
+    u_long nonblocking = 0;   // inherited from the listener
+    ioctlsocket(c, FIONBIO, &nonblocking);
+    // A peer whose machine is gone is noticed after about 15 seconds; until then
+    // its agent counts as alive and cannot register again.
+    tcp_keepalive keep{1, 10000, 500};
+    DWORD ignored = 0;
+    WSAIoctl(c, SIO_KEEPALIVE_VALS, &keep, sizeof(keep), nullptr, 0, &ignored, nullptr, nullptr);
     out.close();
     out.set_socket(static_cast<std::uintptr_t>(c));
     out.listener_ = false;
     out.peer_closed_ = false;
     return Status::success();
+}
+
+bool NetSocket::wait_connection(int milliseconds) const {
+    SOCKET s = static_cast<SOCKET>(reinterpret_cast<std::uintptr_t>(sock_));
+    if (s == INVALID_SOCKET) return false;
+    fd_set ready;
+    FD_ZERO(&ready);
+    FD_SET(s, &ready);
+    timeval limit{milliseconds / 1000, (milliseconds % 1000) * 1000};
+    const int n = ::select(0, &ready, nullptr, nullptr, &limit);
+    if (n == SOCKET_ERROR) ::Sleep(static_cast<DWORD>(milliseconds));   // never a busy loop
+    return n == 1;
 }
 
 std::uint16_t NetSocket::local_port() const {
@@ -176,7 +207,7 @@ Status NetSocket::send_frame(const FrameHeader& hdr, const std::vector<std::uint
     h.magic = kProtocolMagic;
     h.version = kProtocolVersion;
     h.payload_len = static_cast<std::uint32_t>(payload.size());
-    std::uint8_t hdrbuf[kFrameHeaderSize];
+    std::uint8_t hdrbuf[kFrameHeaderSize]{};
     pack_header(h, hdrbuf);
     Status s1 = send_all(hdrbuf, kFrameHeaderSize);
     if (!s1.ok()) return s1;
@@ -213,6 +244,7 @@ void NetSocket::interrupt() const noexcept {}
 Status NetSocket::connect(const std::string&, std::uint16_t) { return Status::failure(ErrorCode::NotImplemented, "no socket backend"); }
 Status NetSocket::bind_listen(const std::string&, std::uint16_t) { return Status::failure(ErrorCode::NotImplemented, "no socket backend"); }
 Status NetSocket::accept(NetSocket&) const { return Status::failure(ErrorCode::NotImplemented, "no socket backend"); }
+bool NetSocket::wait_connection(int) const { return false; }
 std::uint16_t NetSocket::local_port() const { return 0; }
 Status NetSocket::send_all(const std::uint8_t*, std::size_t) { return Status::failure(ErrorCode::NotImplemented, "no socket backend"); }
 Status NetSocket::recv_exact(std::uint8_t*, std::size_t) { return Status::failure(ErrorCode::NotImplemented, "no socket backend"); }

@@ -88,6 +88,10 @@ class AdmissionFabric {
 public:
     AdmissionFabric();
 
+    // Requests and outcomes kept. When there are more, the oldest finished ones
+    // are forgotten; while all of them are unfinished, new ones are deferred.
+    static constexpr std::size_t kMaxRequests = std::size_t{1} << 14;
+
     // --- policy ------------------------------------------------------------
     [[nodiscard]] Status install_policy(const AdmissionPolicy& policy);
     [[nodiscard]] const AdmissionPolicy* policy() const;       // latest
@@ -116,11 +120,14 @@ public:
     // --- evaluation --------------------------------------------------------
     // Evaluate a descriptor. Produces a typed decision; for admit outcomes a
     // provisional reservation is created and its id is returned in the decision.
-    [[nodiscard]] Result<AdmissionDecision> evaluate(const AdmissionDescriptor& descriptor);
+    // The decision is made under `epoch`; it can be committed only while that
+    // epoch is the current one.
+    [[nodiscard]] Result<AdmissionDecision> evaluate(const AdmissionDescriptor& descriptor, CoordinatorEpoch epoch = CoordinatorEpoch(0));
 
     // --- authoritative transitions ----------------------------------------
     // Commit a provisional reservation into ADMITTED. Rejects stale generation.
-    [[nodiscard]] Status commit_admission(const AdmissionRequestId& request_id, const AdmissionGeneration& generation);
+    [[nodiscard]] Status commit_admission(const AdmissionRequestId& request_id, const AdmissionGeneration& generation,
+                                          CoordinatorEpoch epoch = CoordinatorEpoch(0));
     // Release a reservation / admitted request. Idempotent.
     [[nodiscard]] Status release_reservation(const ReservationId& id);
     // Cancel a request (terminal). Valid only from Proposed/Deferred/Evaluating.
@@ -163,14 +170,20 @@ private:
 
     [[nodiscard]] AdmissionDecision build_decision_(const AdmissionDescriptor& d, ReasonCode reason) const;
     [[nodiscard]] ReasonCode classify_capability_(const AdmissionDescriptor& d) const;
-    [[nodiscard]] ReasonCode classify_quota_(const AdmissionDescriptor& d, const ResourceVector& demand, ResourceVector& committed_remaining, std::string& what) const;
+    [[nodiscard]] ReasonCode classify_quota_(const AdmissionDescriptor& d, const ResourceVector& demand, Nanoseconds duration, ResourceVector& committed_remaining, std::string& what) const;
     [[nodiscard]] SloFeasibility evaluate_slo_(const AdmissionDescriptor& d, const DurationPrediction& dur) const;
 
     [[nodiscard]] Status transition_(const AdmissionRequestId& id, RequestLifecycle from, RequestLifecycle to, const AdmissionDescriptor& d);
 
     // Expire provisional reservations whose lifetime has elapsed, returning
-    // their capacity, and move the requests they backed to Expired.
+    // their capacity, and move the requests they backed to Expired. A request
+    // deferred for longer than the policy allows expires as well.
     void expire_reservations_(TimePoint now);
+    void drop_finished_requests_();
+    // The overcommit the latest policy grants to everyone.
+    void bind_base_overcommit_();
+    // Reads a saved state into this (new) engine.
+    [[nodiscard]] Status load_state_(ByteReader& r);
     // Reservations that currently hold capacity (provisional or committed).
     [[nodiscard]] std::uint64_t active_reservation_count_() const;
 };

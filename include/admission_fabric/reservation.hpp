@@ -65,6 +65,13 @@ public:
     void set_total(const ResourceVector& total) { total_ = total; }
     [[nodiscard]] const ResourceVector& total() const { return total_; }
 
+    // Finished reservations are kept as history until the table is full.
+    static constexpr std::size_t kMaxReservations = std::size_t{1} << 16;
+
+    // What the device itself reported as taken at `as_of`. Work committed here
+    // before that moment is part of it; the rest belongs to others.
+    void set_device_use(const ResourceVector& in_use, TimePoint as_of) { device_use_ = in_use; device_use_at_ = as_of; }
+
     void set_overcommit_mode(OvercommitMode mode) { overcommit_mode_ = mode; }
     [[nodiscard]] OvercommitMode overcommit_mode() const { return overcommit_mode_; }
     // Explicit bounded overcommit allowance (beyond total). Exposed so the
@@ -116,11 +123,23 @@ public:
         }
         return false;
     }
+    // Reserved and committed here, plus what others use on the device.
+    [[nodiscard]] ResourceVector held() const {
+        ResourceVector sum = reserved_sum_.sat_add(used_sum_);
+        if (device_use_.is_zero()) return sum;
+        ResourceVector seen;
+        for (const auto& [id, r] : reservations_) {
+            if (r.status == ReservationStatus::Committed && r.created_at <= device_use_at_) seen = seen.sat_add(r.demand);
+        }
+        return sum.sat_add(device_use_.sat_sub(seen));
+    }
+
     [[nodiscard]] ResourceVector availability() const {
         ResourceVector a;
+        const ResourceVector taken = held();
         for (std::uint8_t i = 0; i < kResourceCount; ++i) {
             ResourceId id = static_cast<ResourceId>(i);
-            a.set(id, sat_sub(dim_ceiling(id), sat_add(reserved_sum_.get(id), used_sum_.get(id))));
+            a.set(id, sat_sub(dim_ceiling(id), taken.get(id)));
         }
         return a;
     }
@@ -132,6 +151,9 @@ public:
         // Identity collision.
         if (reservations_.count(id) != 0)
             return Result<ReservationId>::fail(ErrorCode::ReservationIdentityCollision, "reservation id already exists");
+        if (reservations_.size() >= kMaxReservations) drop_finished_();
+        if (reservations_.size() >= kMaxReservations)
+            return Result<ReservationId>::fail(ErrorCode::InsufficientCapacity, "reservation table is full");
         // No reservation of zero capacity (avoid degenerate accounting).
         if (demand.is_zero())
             return Result<ReservationId>::fail(ErrorCode::InvalidArgument, "reservation demand is all-zero");
@@ -142,9 +164,10 @@ public:
         ResourceVector used_plus_reserved;
         if (!used_sum_.try_add(next, used_plus_reserved))
             return Result<ReservationId>::fail(ErrorCode::ReservationOverflow, "used+reserved overflow");
+        const ResourceVector taken = held();
         for (std::uint8_t di = 0; di < kResourceCount; ++di) {
             ResourceId dim = static_cast<ResourceId>(di);
-            if (used_plus_reserved.get(dim) > dim_ceiling(dim)) {
+            if (sat_add(taken.get(dim), demand.get(dim)) > dim_ceiling(dim)) {
                 return Result<ReservationId>::fail(ErrorCode::InsufficientCapacity,
                     std::string("insufficient ") + resource_name(dim));
             }
@@ -314,6 +337,8 @@ private:
     ResourceVector overcommit_allowance_;
     ResourceVector reserved_sum_;
     ResourceVector used_sum_;
+    ResourceVector device_use_;
+    TimePoint device_use_at_;
     OvercommitMode overcommit_mode_{OvercommitMode::None};
     std::map<ReservationId, ResourceReservation> reservations_;
     std::uint64_t generation_{1};
@@ -324,6 +349,14 @@ private:
     [[nodiscard]] std::uint64_t next_generation_() {
         if (generation_ == (std::numeric_limits<std::uint64_t>::max)()) generation_ = 1; else ++generation_;
         return generation_;
+    }
+
+    // Forgets finished reservations, oldest id first, until the table is half full.
+    void drop_finished_() {
+        for (auto it = reservations_.begin(); it != reservations_.end() && reservations_.size() > kMaxReservations / 2;) {
+            const bool active = it->second.status == ReservationStatus::Reserved || it->second.status == ReservationStatus::Committed;
+            if (active) ++it; else it = reservations_.erase(it);
+        }
     }
 
     void expire_unsafe(std::map<ReservationId, ResourceReservation>::iterator it) {

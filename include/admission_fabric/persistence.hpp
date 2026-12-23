@@ -22,7 +22,7 @@ struct PersistenceConfig {
     std::filesystem::path path;
     std::uint32_t magic{0xAF1FA000u};
     std::uint32_t version{1u};
-    std::filesystem::path temp_path() const { return std::filesystem::path(path.string() + ".tmp"); }
+    std::filesystem::path temp_path() const { return std::filesystem::path(path) += ".tmp"; }
 };
 
 class StateStore {

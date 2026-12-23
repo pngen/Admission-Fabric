@@ -2,6 +2,9 @@
 #include "admission_fabric/codec.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <system_error>
+#include <thread>
 
 namespace admission_fabric {
 
@@ -15,15 +18,16 @@ Status Coordinator::bind(const std::string& host, std::uint16_t port) {
 CoordinatorEpoch Coordinator::next_epoch_() { return epoch_.next(); }
 
 void Coordinator::stop() {
-    running_ = false;
-    listener_.close();
     std::list<ConnThread> threads;
     {
-        std::lock_guard<std::mutex> lk(conn_mu_);
+        std::unique_lock<std::mutex> lk(conn_mu_);
         stopping_ = true;
+        running_ = false;
         // A connection thread may be blocked in a receive on a peer that stays
         // silent. End that receive, or the join below would wait on the peer.
         for (NetSocket* live : live_conns_) live->interrupt();
+        accepting_done_.wait(lk, [&] { return accepting_ == 0; });
+        listener_.close();
         threads.swap(conn_threads_);
     }
     for (ConnThread& t : threads) {
@@ -54,29 +58,56 @@ void Coordinator::serve(NetSocket& conn) {
     live_conns_.erase(std::find(live_conns_.begin(), live_conns_.end(), &conn));
 }
 
+bool Coordinator::next_connection(NetSocket& conn, Status& error) {
+    {
+        std::lock_guard<std::mutex> lk(conn_mu_);
+        if (stopping_) return false;
+        ++accepting_;
+    }
+    bool got = false;
+    error = Status::success();
+    if (!listener_.valid()) error = Status::failure(ErrorCode::SocketError, "not listening");
+    while (error.ok() && !stopping_ && !got) {
+        // A connection that is gone before it was accepted concerns nobody else.
+        if (!listener_.wait_connection(50)) continue;
+        got = listener_.accept(conn).ok();
+        if (!got) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::lock_guard<std::mutex> lk(conn_mu_);
+    --accepting_;
+    accepting_done_.notify_all();
+    return got;
+}
+
 Status Coordinator::run() {
-    running_ = true;
-    while (running_) {
+    Status error;
+    for (;;) {
         NetSocket conn;
-        Status s = listener_.accept(conn);
-        if (!s.ok()) return s;
+        running_ = !stopping_;
+        if (!next_connection(conn, error)) break;
         std::lock_guard<std::mutex> lk(conn_mu_);
         if (stopping_) break;
         reap_finished_locked();
+        if (conn_threads_.size() >= kMaxConnections) continue;   // refused: the socket closes
         conn_threads_.emplace_back();
         ConnThread& slot = conn_threads_.back();
-        slot.thread = std::thread([this, &slot, c = std::move(conn)]() mutable {
-            serve(c);
-            slot.done = true;
-        });
+        try {
+            slot.thread = std::thread([this, &slot, c = std::move(conn)]() mutable {
+                serve(c);
+                slot.done = true;
+            });
+        } catch (const std::system_error&) {
+            conn_threads_.pop_back();   // no thread to be had: this peer is dropped
+        }
     }
-    return Status::success();
+    running_ = false;
+    return error;
 }
 
 Status Coordinator::accept_and_handle_once() {
     NetSocket conn;
-    Status s = listener_.accept(conn);
-    if (!s.ok()) return s;
+    Status error;
+    if (!next_connection(conn, error)) return error.ok() ? Status::failure(ErrorCode::SocketError, "stopped") : error;
     serve(conn);
     return Status::success();
 }
@@ -108,6 +139,16 @@ void Coordinator::dispatch(NetSocket& conn) {
                 ByteWriter w; encode_error_response(w, ErrorCode::AgentBootMismatch, "stale or mismatched agent boot identity");
                 admission_fabric::send_frame(conn, static_cast<std::uint16_t>(WireType::ErrorResponse), hdr.correlation, w.data());
                 return;
+            }
+            // The generations of one boot go on across its connections.
+            if (it != agents_.end() && it->second->boot == boot) ctx->capacity_generation = it->second->capacity_generation;
+            if (it == agents_.end() && agents_.size() >= kMaxAgents) {
+                std::erase_if(agents_, [](const auto& entry) { return !entry.second->alive; });
+                if (agents_.size() >= kMaxAgents) {
+                    ByteWriter w; encode_error_response(w, ErrorCode::OperationNotPermitted, "too many agents");
+                    admission_fabric::send_frame(conn, static_cast<std::uint16_t>(WireType::ErrorResponse), hdr.correlation, w.data());
+                    return;
+                }
             }
             agents_[id] = ctx;   // replaces a dead (fenced) agent with a fresh boot
         }
@@ -167,6 +208,9 @@ void Coordinator::handle_agent(AgentConn& ctx) {
                 // Client threads read this snapshot through choose_snapshot().
                 std::lock_guard<std::mutex> lk(mu_);
                 ctx.snapshot = snap;
+                // Age counts from the receipt when the agent's clock is ahead.
+                ctx.snapshot.timestamp = (std::min)(snap.timestamp, TimePoint(SystemClock::now()));
+                ctx.has_snapshot = true;
                 ctx.capacity_generation = snap.generation.value();
             }
             ByteWriter w; w.u64(snap.generation.value());
@@ -191,6 +235,9 @@ void Coordinator::handle_client_frame(NetSocket& conn, FrameHeader hdr, std::vec
                     admission_fabric::send_frame(conn, static_cast<std::uint16_t>(WireType::ErrorResponse), hdr.correlation, w.data());
                     break;
                 }
+                // Read before the capacity view: when an agent is lost in between,
+                // the decision counts as made before that and cannot be committed.
+                const CoordinatorEpoch decided_under = epoch();
                 const std::optional<ResourceSnapshot> snap = choose_snapshot(d);
                 ResourceSnapshot empty;
                 if (!snap.has_value()) {
@@ -205,7 +252,7 @@ void Coordinator::handle_client_frame(NetSocket& conn, FrameHeader hdr, std::vec
                     // step: no other connection may change the engine in between.
                     std::lock_guard<std::mutex> elk(engine_mu_);
                     engine_.set_snapshot(snap.has_value() ? *snap : empty);
-                    auto rr = engine_.evaluate(d);
+                    auto rr = engine_.evaluate(d, decided_under);
                     if (rr.has_value()) {
                         encode_evaluate_response(w, rr.value(), 0);
                     } else {
@@ -226,7 +273,8 @@ void Coordinator::handle_client_frame(NetSocket& conn, FrameHeader hdr, std::vec
                     break;
                 }
                 Status cs = Status::success();
-                { std::lock_guard<std::mutex> elk(engine_mu_); cs = engine_.commit_admission(id, gen); }
+                const CoordinatorEpoch now_under = epoch();
+                { std::lock_guard<std::mutex> elk(engine_mu_); cs = engine_.commit_admission(id, gen, now_under); }
                 ByteWriter w; w.i32(static_cast<std::int32_t>(cs.code()));
                 admission_fabric::send_frame(conn, static_cast<std::uint16_t>(WireType::CommitResponse), hdr.correlation, w.data());
                 break;
@@ -283,10 +331,11 @@ std::optional<ResourceSnapshot> Coordinator::choose_snapshot(const AdmissionDesc
     const ResourceSnapshot* best = nullptr;
     std::uint64_t best_free = 0;
     for (auto& [id, a] : agents_) {
-        if (!a->alive) continue;
+        if (!a->alive || !a->has_snapshot || !a->snapshot.healthy) continue;
         Capabilities req;
         if (!d.backend.empty()) req.add(Capabilities::backend(d.backend));
         if (!d.dtype.empty()) req.add(Capabilities::dtype(d.dtype));
+        if (!d.quantization.empty()) req.add(Capabilities::quantization(d.quantization));
         if (!a->snapshot.capabilities.contains_all(req)) continue;
         std::uint64_t free = a->snapshot.headroom().get(ResourceId::AcceleratorMemory);
         if (!best || free > best_free) { best = &a->snapshot; best_free = free; }

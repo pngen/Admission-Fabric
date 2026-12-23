@@ -6,12 +6,21 @@
 #include <string>
 #include <thread>
 
+// A port number, or -1 when `text` is none.
+static int parse_port(const char* text) {
+    char* end = nullptr;
+    const long v = std::strtol(text, &end, 10);
+    return (end != text && *end == '\0' && v >= 0 && v <= 65535) ? static_cast<int>(v) : -1;
+}
+
 int main(int argc, char** argv) {
     using namespace admission_fabric;
     // usage: agent <host> <port> <agent_id> <boot_id> <vram_bytes> [device]
     if (argc < 6) { std::fprintf(stderr, "usage: agent host port agent_id boot_id vram_bytes\n"); return 2; }
     std::string host = argv[1];
-    std::uint16_t port = static_cast<std::uint16_t>(std::atoi(argv[2]));
+    const int port_arg = parse_port(argv[2]);
+    if (port_arg <= 0) { std::fprintf(stderr, "invalid port: %s\n", argv[2]); return 2; }
+    const std::uint16_t port = static_cast<std::uint16_t>(port_arg);
     AgentId id(std::strtoull(argv[3], nullptr, 10));
     AgentBootId boot(std::strtoull(argv[4], nullptr, 10));
     ByteCount vram = std::strtoull(argv[5], nullptr, 10);
@@ -54,7 +63,10 @@ int main(int argc, char** argv) {
     if (!s.ok()) { std::fprintf(stderr, "capacity failed: %s\n", s.message().c_str()); return 1; }
     std::printf("REGISTERED %llu\n", static_cast<unsigned long long>(id.value()));
     std::fflush(stdout);
-    Status runres = agent.run();
-    (void)runres;
+    // The coordinator trusts a report for a limited time only.
+    snap.generation = snap.generation.next();
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    s = agent.run_reporting(snap, Seconds(1));
+    if (!s.ok()) { std::fprintf(stderr, "coordinator lost: %s\n", s.message().c_str()); return 1; }
     return 0;
 }

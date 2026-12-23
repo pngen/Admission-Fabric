@@ -11,6 +11,9 @@
 #include "admission_fabric/resource.hpp"
 #include "admission_fabric/slo.hpp"
 
+#include <limits>
+#include <string>
+
 using namespace admission_fabric;
 
 static AdmissionPolicy default_policy() {
@@ -384,6 +387,317 @@ AF_TEST(engine_decision_records_the_governing_policy_generation) {
     AF_CHECK(r.has_value() && r.value().is_admit());
     AF_CHECK(r.has_value() && r.value().policy_generation == f.policies().latest_generation());
     AF_CHECK(r.has_value() && r.value().policy_generation == PolicyGeneration(2));
+}
+
+static ResourceSnapshot snapshot_of(std::uint64_t generation, ByteCount vram) {
+    ResourceSnapshot s;
+    s.generation = ResourceSnapshotGeneration(generation);
+    s.timestamp = SystemClock::now();
+    s.agent_id = AgentId(1);
+    s.boot_id = AgentBootId(9);
+    s.total.set(ResourceId::AcceleratorMemory, vram);
+    s.total.set(ResourceId::HostMemory, ByteCount{4} << 30);
+    s.total.set(ResourceId::PinnedHostMemory, ByteCount{1} << 30);
+    s.total.set(ResourceId::ExecutionSlots, 64);
+    s.total.set(ResourceId::SequenceSlots, 256);
+    s.capabilities = cuda_caps();
+    for (auto& p : s.pressure) p = PressureLevel::Low;
+    for (auto& p : s.provenance) p = Provenance::Measured;
+    return s;
+}
+static AdmissionDescriptor desc_with_id(std::uint64_t id) {
+    AdmissionDescriptor d = make_desc(ModelId(7), ModelRevision(1));
+    d.admission_request_id = AdmissionRequestId(id);
+    d.request_id = RequestId(id * 10);
+    return d;
+}
+static AdmissionDecision decide(AdmissionFabric& f, const AdmissionDescriptor& d) {
+    auto r = f.evaluate(d);
+    AF_CHECK(r.has_value());
+    return r.has_value() ? r.value() : AdmissionDecision{};
+}
+
+// Regression: a footprint too large for 64 bits saturates; it never wraps to a
+// small one that is admitted.
+AF_TEST(oversized_footprint_is_not_admitted) {
+    AdmissionFabric f = make_engine(ByteCount{8} << 30, cuda_caps());
+    PredictionProfile p = model_profile(ModelId(7), ModelRevision(1));
+    p.per_token_kv_bytes = (std::numeric_limits<ByteCount>::max)() / 1000;
+    AF_CHECK(f.register_profile(p));
+    AF_CHECK(!decide(f, desc_with_id(1)).is_admit());
+}
+
+// Regression: the memory a request may grow to is what it is allowed to
+// generate, not what it is expected to.
+AF_TEST(memory_covers_the_maximum_output) {
+    AdmissionFabric f = make_engine(ByteCount{8} << 30, cuda_caps());
+    AdmissionDescriptor d = desc_with_id(1);
+    d.expected_output_tokens = 10;
+    d.max_output_tokens = 100000;
+    const AdmissionDecision dec = decide(f, d);
+    AF_CHECK(dec.memory_prediction.footprint.kv_growth >= ByteCount{1024} * 101000);
+}
+
+// Regression: a very long or an unknown run time is never "deadline met".
+AF_TEST(long_and_unknown_durations_miss_the_deadline) {
+    AdmissionFabric f = make_engine(ByteCount{8} << 30, cuda_caps());
+    PredictionProfile p = model_profile(ModelId(7), ModelRevision(1));
+    p.decode_tokens_per_sec = 1e-12;
+    AF_CHECK(f.register_profile(p));
+    AdmissionDescriptor d = desc_with_id(1);
+    d.deadline = Nanoseconds(Seconds(60));
+    AF_CHECK(decide(f, d).reason == ReasonCode::RejectInfeasible || f.request(d.admission_request_id)->lifecycle == RequestLifecycle::Rejected);
+
+    p.decode_tokens_per_sec = 0.0;   // not known
+    p.prefill_tokens_per_sec = 0.0;
+    AF_CHECK(f.register_profile(p));
+    AdmissionDescriptor e = desc_with_id(2);
+    e.deadline = Nanoseconds(Milliseconds(100));
+    AF_CHECK(!decide(f, e).is_admit());
+
+    // A requested SLO is an obligation like a deadline.
+    AF_CHECK(f.register_profile(model_profile(ModelId(7), ModelRevision(1))));
+    AdmissionDescriptor g = desc_with_id(3);
+    g.requested_slo = 0.5;
+    AF_CHECK(!decide(f, g).is_admit());
+
+    // Ratios and rates that are no numbers are refused.
+    p.safety_margin_ratio = std::numeric_limits<double>::quiet_NaN();
+    AF_CHECK(!f.register_profile(p));
+}
+
+// Regression: the transfer time counts once against a deadline.
+AF_TEST(transfer_time_counts_once) {
+    AdmissionFabric f = make_engine(ByteCount{8} << 30, cuda_caps());
+    PredictionProfile p = model_profile(ModelId(7), ModelRevision(1));
+    p.prefill_tokens_per_sec = 1e9;
+    p.decode_tokens_per_sec = 1e9;
+    p.transfer_bytes_per_sequence = 1000000;
+    p.transfer_bytes_per_sec = 1e6;   // one second
+    AF_CHECK(f.register_profile(p));
+    AdmissionDescriptor d = desc_with_id(1);
+    d.deadline = Nanoseconds(Milliseconds(1800));
+    AF_CHECK(decide(f, d).is_admit());
+}
+
+// Regression: one observation does not replace the margins of the profile.
+AF_TEST(learning_keeps_the_configured_margins) {
+    AdmissionFabric f = make_engine(ByteCount{64} << 30, cuda_caps());
+    PredictionProfile p = model_profile(ModelId(7), ModelRevision(1));
+    p.safety_margin_ratio = 0.50;
+    p.fragmentation_ratio = 0.25;
+    AF_CHECK(f.register_profile(p));
+    Observation o;
+    o.kind = ObservationKind::Completed;
+    o.tenant_id = TenantId(3);
+    o.model_id = ModelId(7);
+    o.model_revision = ModelRevision(1);
+    o.backend = "cuda";
+    o.dtype = "fp16";
+    f.observe(o);
+    const MemoryFootprint m = decide(f, desc_with_id(1)).memory_prediction.footprint;
+    AF_CHECK(m.safety_margin >= m.base() / 100 * 49);
+    AF_CHECK(m.fragmentation_allowance >= m.base() / 100 * 24);
+}
+
+// Regression: capacity that others use on the device is not handed out.
+AF_TEST(capacity_used_by_others_is_not_available) {
+    AdmissionFabric f = make_engine(ByteCount{8} << 30, cuda_caps());
+    ResourceSnapshot s = snapshot_of(1, ByteCount{8} << 30);
+    s.used.set(ResourceId::AcceleratorMemory, (ByteCount{8} << 30) - (ByteCount{100} << 20));
+    f.set_snapshot(s);
+    AF_CHECK(decide(f, desc_with_id(1)).reason == ReasonCode::DeferCapacity);
+
+    // Work committed here is part of the device's report and counts once.
+    AdmissionFabric g = make_engine(ByteCount{8} << 30, cuda_caps());
+    g.set_snapshot(snapshot_of(1, ByteCount{8} << 30));
+    const AdmissionDecision first = decide(g, desc_with_id(1));
+    AF_CHECK(first.is_admit());
+    AF_CHECK(g.commit_admission(AdmissionRequestId(1), first.admission_generation).ok());
+    const ByteCount mine = g.reservations().used().get(ResourceId::AcceleratorMemory);
+    ResourceSnapshot later = snapshot_of(2, ByteCount{8} << 30);
+    later.used.set(ResourceId::AcceleratorMemory, mine);
+    g.set_snapshot(later);
+    AF_CHECK(g.reservations().availability().get(ResourceId::AcceleratorMemory) == (ByteCount{8} << 30) - mine);
+}
+
+// Regression: an unhealthy device takes no work, and neither an older view of
+// the device nor an older quota replaces the newer one.
+AF_TEST(device_health_and_generations_are_respected) {
+    AdmissionFabric f = make_engine(ByteCount{8} << 30, cuda_caps());
+    ResourceSnapshot s = snapshot_of(5, ByteCount{8} << 30);
+    s.healthy = false;
+    f.set_snapshot(s);
+    AF_CHECK(decide(f, desc_with_id(1)).reason == ReasonCode::DeferCapacity);
+    f.set_snapshot(snapshot_of(4, ByteCount{8} << 30));
+    AF_CHECK(decide(f, desc_with_id(2)).reason == ReasonCode::DeferCapacity);
+    ResourceSnapshot stale = snapshot_of(6, ByteCount{8} << 30);
+    stale.provenance[0] = Provenance::Stale;
+    f.set_snapshot(stale);
+    AF_CHECK(decide(f, desc_with_id(3)).reason == ReasonCode::RejectStale);
+    f.set_snapshot(snapshot_of(7, ByteCount{8} << 30));
+
+    QuotaSnapshot q(true);
+    q.source_authority = "quota";
+    q.generation = 2;
+    q.timestamp = SystemClock::now();
+    q.token_budget = 10;
+    f.set_quota(q);
+    q.generation = 1;
+    q.token_budget = 0;
+    f.set_quota(q);
+    AF_CHECK(decide(f, desc_with_id(4)).is_reject());
+}
+
+// Regression: every limit of the quota is enforced, also against what was
+// admitted since the quota snapshot was taken.
+AF_TEST(every_quota_limit_is_enforced) {
+    auto engine_with = [](const QuotaSnapshot& q) {
+        AdmissionFabric f = make_engine(ByteCount{8} << 30, cuda_caps());
+        f.set_quota(q);
+        return f;
+    };
+    QuotaSnapshot q(true);
+    q.source_authority = "quota";
+    q.timestamp = SystemClock::now();
+
+    QuotaSnapshot one = q;
+    one.max_concurrent_requests = 1;
+    AdmissionFabric f = engine_with(one);
+    AF_CHECK(decide(f, desc_with_id(1)).is_admit());
+    AF_CHECK(decide(f, desc_with_id(2)).reason == ReasonCode::DeferQuota);
+
+    QuotaSnapshot seq = q;
+    seq.max_sequences = 1;
+    AdmissionFabric g = engine_with(seq);
+    AF_CHECK(decide(g, desc_with_id(1)).is_admit());
+    AF_CHECK(decide(g, desc_with_id(2)).reason == ReasonCode::DeferQuota);
+
+    QuotaSnapshot time = q;
+    time.compute_time_allowance = Milliseconds(1);
+    AdmissionFabric h = engine_with(time);
+    AF_CHECK(decide(h, desc_with_id(1)).reason == ReasonCode::RejectQuota);
+
+    QuotaSnapshot tokens = q;
+    tokens.token_budget = 5000;
+    AdmissionFabric i = engine_with(tokens);
+    AdmissionDescriptor d = desc_with_id(1);
+    d.max_output_tokens = 5000;
+    AF_CHECK(!decide(i, d).is_admit());
+
+    QuotaSnapshot memory = q;
+    AdmissionFabric probe = make_engine(ByteCount{8} << 30, cuda_caps());
+    AF_CHECK(decide(probe, desc_with_id(1)).is_admit());
+    memory.limits.set(ResourceId::AcceleratorMemory, probe.reservations().reserved().get(ResourceId::AcceleratorMemory) * 3 / 2);
+    AdmissionFabric k = engine_with(memory);
+    AF_CHECK(decide(k, desc_with_id(1)).is_admit());
+    AF_CHECK(decide(k, desc_with_id(2)).reason == ReasonCode::DeferQuota);
+}
+
+// Regression: overcommit that depends on the prediction needs the confidence
+// the policy asks for, and "feasible with risk" can be refused.
+AF_TEST(risk_options_of_the_policy_are_applied) {
+    AdmissionFabric f = make_engine(ByteCount{1} << 30, cuda_caps());   // the model alone needs more
+    AdmissionPolicy p = default_policy();
+    p.overcommit = OvercommitMode::PredictionAware;
+    p.overcommit_allowance.set(ResourceId::AcceleratorMemory, ByteCount{8} << 30);
+    p.overcommit_confidence_min = 1.0;
+    AF_CHECK(f.install_policy(p).ok());
+    AF_CHECK(decide(f, desc_with_id(1)).reason == ReasonCode::DeferCapacity);
+    p.overcommit_confidence_min = 0.0;
+    AF_CHECK(f.install_policy(p).ok());
+    AF_CHECK(decide(f, desc_with_id(2)).is_admit());
+
+    AdmissionFabric g = make_engine(ByteCount{8} << 30, cuda_caps());
+    AdmissionPolicy q = default_policy();
+    q.admit_slo_feasible_with_risk = false;
+    AF_CHECK(g.install_policy(q).ok());
+    AdmissionDescriptor d = desc_with_id(1);
+    d.latency_class = LatencyClass::Interactive;   // no deadline given: feasible with risk
+    AF_CHECK(decide(g, d).reason == ReasonCode::DeferSlo);
+}
+
+// Regression: a request is deferred at most max_deferrals times and expires
+// after defer_max_wait; its id stays with it.
+AF_TEST(deferral_is_bounded_and_keeps_its_identity) {
+    AdmissionFabric f = make_engine(ByteCount{1} << 30, cuda_caps());
+    const AdmissionDescriptor d = desc_with_id(1);
+    AF_CHECK(decide(f, d).is_defer());
+    AdmissionDescriptor other = d;
+    other.tenant_id = TenantId(77);
+    AF_CHECK(decide(f, other).reason == ReasonCode::RejectMalformed);
+    AF_CHECK(f.request(d.admission_request_id)->descriptor.tenant_id == d.tenant_id);
+    AF_CHECK(decide(f, d).is_defer());
+    AF_CHECK(decide(f, d).reason == ReasonCode::RejectExpired);
+
+    AdmissionPolicy p = default_policy();
+    p.defer_max_wait = Nanoseconds(1);
+    AF_CHECK(f.install_policy(p).ok());
+    AF_CHECK(decide(f, desc_with_id(2)).is_defer());
+    const TimePoint t = SystemClock::now();
+    while (SystemClock::now() - t < Milliseconds(1)) {}
+    AF_CHECK(decide(f, desc_with_id(2)).reason == ReasonCode::RejectExpired);
+}
+
+// Regression: a dtype without a backend is still a requirement, and capacity
+// that is not known defers before capabilities are judged.
+AF_TEST(capability_is_judged_on_known_capacity) {
+    AdmissionFabric f = make_engine(ByteCount{8} << 30, cuda_caps());
+    AdmissionDescriptor d = desc_with_id(1);
+    d.backend.clear();
+    d.dtype = "int4";
+    AF_CHECK(decide(f, d).reason == ReasonCode::RejectCapability);
+
+    AdmissionFabric g = make_engine(ByteCount{8} << 30, cuda_caps());
+    ResourceSnapshot none;
+    none.generation = ResourceSnapshotGeneration(1);
+    none.timestamp = SystemClock::now();
+    for (auto& p : none.provenance) p = Provenance::Unavailable;
+    g.set_snapshot(none);
+    AF_CHECK(decide(g, desc_with_id(1)).reason == ReasonCode::DeferCapacity);
+}
+
+// Regression: a reservation lives no longer than the request asked for.
+AF_TEST(reservation_honours_the_admission_ttl) {
+    AdmissionFabric f = make_engine(ByteCount{8} << 30, cuda_caps());
+    AdmissionDescriptor d = desc_with_id(1);
+    d.admission_ttl = Milliseconds(1);
+    const AdmissionDecision dec = decide(f, d);
+    AF_CHECK(dec.is_admit());
+    const TimePoint t = SystemClock::now();
+    while (SystemClock::now() - t < Milliseconds(5)) {}
+    AF_CHECK(!f.commit_admission(d.admission_request_id, dec.admission_generation).ok());
+    AF_CHECK(f.reservations().reserved().is_zero());
+}
+
+// Regression: a decision made under one coordinator epoch cannot be committed
+// under another.
+AF_TEST(commit_needs_the_epoch_of_the_decision) {
+    AdmissionFabric f = make_engine(ByteCount{8} << 30, cuda_caps());
+    const AdmissionDescriptor d = desc_with_id(1);
+    auto r = f.evaluate(d, CoordinatorEpoch(4));
+    AF_CHECK(r.has_value() && r.value().is_admit() && r.value().epoch == CoordinatorEpoch(4));
+    if (!r.has_value()) return;
+    AF_CHECK(f.commit_admission(d.admission_request_id, r.value().admission_generation, CoordinatorEpoch(5)).code() == ErrorCode::StaleEpoch);
+    AF_CHECK(f.commit_admission(d.admission_request_id, r.value().admission_generation, CoordinatorEpoch(4)).ok());
+}
+
+// Regression: finished requests are forgotten when the table is full; ones that
+// hold capacity stay.
+AF_TEST(request_history_is_bounded) {
+    AdmissionFabric f = make_engine(ByteCount{8} << 30, cuda_caps());
+    AdmissionPolicy patient = default_policy();
+    patient.max_snapshot_age = Seconds(3600);   // the loop may take longer than the default age
+    AF_CHECK(f.install_policy(patient).ok());
+    AF_CHECK(decide(f, desc_with_id(1)).is_admit());
+    for (std::uint64_t i = 0; i < AdmissionFabric::kMaxRequests + 10; ++i) {
+        AdmissionDescriptor d = desc_with_id(100 + i);
+        d.dtype = "int4";   // rejected
+        if (f.evaluate(d).value().reason != ReasonCode::RejectCapability) { AF_CHECK(false); break; }
+    }
+    AF_CHECK(f.request_count() <= AdmissionFabric::kMaxRequests);
+    AF_CHECK(f.request(AdmissionRequestId(1)) != nullptr);
+    AF_CHECK(f.reservations().verify_accounting());
 }
 
 AF_TEST_MAIN("admission-fabric-engine");

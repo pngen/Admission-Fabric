@@ -5,33 +5,50 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 namespace admission_fabric {
 
 AdmissionFabric::AdmissionFabric() = default;
 
-Status AdmissionFabric::install_policy(const AdmissionPolicy& policy) {
-    Status s = policy_.install(policy);
-    if (!s.ok()) return s;
+void AdmissionFabric::bind_base_overcommit_() {
     if (const AdmissionPolicy* p = policy_.latest()) {
         reservations_.set_overcommit_mode(p->overcommit);
         if (p->overcommit == OvercommitMode::None) reservations_.set_overcommit_allowance(ResourceVector());
         else reservations_.set_overcommit_allowance(p->overcommit_allowance);
     }
+}
+
+Status AdmissionFabric::install_policy(const AdmissionPolicy& policy) {
+    Status s = policy_.install(policy);
+    if (!s.ok()) return s;
+    bind_base_overcommit_();
     return Status::success();
 }
 
 bool AdmissionFabric::register_profile(const PredictionProfile& profile) { return predictor_.register_profile(profile); }
 
 void AdmissionFabric::set_snapshot(const ResourceSnapshot& snapshot) {
+    // An older view of the same agent never replaces a newer one.
+    if (has_snapshot_ && snapshot.agent_id == snapshot_.agent_id && snapshot.boot_id == snapshot_.boot_id
+        && snapshot.generation < snapshot_.generation) return;
     snapshot_ = snapshot;
+    // A clock that runs ahead must not keep a view fresh for longer.
+    snapshot_.timestamp = (std::min)(snapshot_.timestamp, TimePoint(SystemClock::now()));
     has_snapshot_ = true;
     reservations_.set_total(snapshot_.total);
+    reservations_.set_device_use(snapshot_.used.sat_add(snapshot_.reserved), snapshot_.timestamp);
 }
 
-void AdmissionFabric::set_quota(const QuotaSnapshot& quota) { quota_ = quota; }
+void AdmissionFabric::set_quota(const QuotaSnapshot& quota) {
+    // Generations of one authority only move forward.
+    if (quota.present_ && quota_.present_ && quota.source_authority == quota_.source_authority
+        && quota.generation < quota_.generation) return;
+    quota_ = quota;
+}
 
 AdmissionGeneration AdmissionFabric::next_admission_generation_() {
     AdmissionGeneration g = admission_generation_;
@@ -98,7 +115,12 @@ Status AdmissionFabric::transition_(const AdmissionRequestId& id, RequestLifecyc
 
 void AdmissionFabric::expire_reservations_(TimePoint now) {
     reservations_.expire_stale(now);
+    const AdmissionPolicy* pol = policy_.latest();
     for (auto& [rid, rec] : requests_) {
+        if (rec.lifecycle == RequestLifecycle::Deferred && pol != nullptr && now - rec.created_at > pol->defer_max_wait) {
+            rec.lifecycle = RequestLifecycle::Expired;
+            rec.updated_at = now;
+        }
         if (rec.lifecycle != RequestLifecycle::Reserved) continue;
         if (!rec.last_decision.has_value() || !rec.last_decision->reservation_id.has_value()) continue;
         const ResourceReservation* r = reservations_.find(*rec.last_decision->reservation_id);
@@ -107,6 +129,23 @@ void AdmissionFabric::expire_reservations_(TimePoint now) {
             rec.updated_at = now;
         }
     }
+}
+
+void AdmissionFabric::drop_finished_requests_() {
+    if (requests_.size() < kMaxRequests) return;
+    std::vector<std::pair<TimePoint, AdmissionRequestId>> finished;
+    for (const auto& [id, rec] : requests_) {
+        switch (rec.lifecycle) {
+            case RequestLifecycle::Released:
+            case RequestLifecycle::Rejected:
+            case RequestLifecycle::Expired:
+            case RequestLifecycle::Cancelled: finished.emplace_back(rec.updated_at, id); break;
+            default: break;
+        }
+    }
+    std::sort(finished.begin(), finished.end());
+    if (finished.size() > requests_.size() - kMaxRequests / 2) finished.resize(requests_.size() - kMaxRequests / 2);
+    for (const auto& [at, id] : finished) requests_.erase(id);
 }
 
 std::uint64_t AdmissionFabric::active_reservation_count_() const {
@@ -118,9 +157,8 @@ std::uint64_t AdmissionFabric::active_reservation_count_() const {
 }
 
 ReasonCode AdmissionFabric::classify_capability_(const AdmissionDescriptor& d) const {
-    if (d.backend.empty()) return ReasonCode::Admit;
     Capabilities required;
-    required.add(Capabilities::backend(d.backend));
+    if (!d.backend.empty()) required.add(Capabilities::backend(d.backend));
     if (!d.dtype.empty()) required.add(Capabilities::dtype(d.dtype));
     if (!d.quantization.empty()) required.add(Capabilities::quantization(d.quantization));
     Capabilities avail = snapshot_.capabilities;
@@ -129,9 +167,15 @@ ReasonCode AdmissionFabric::classify_capability_(const AdmissionDescriptor& d) c
 }
 
 ReasonCode AdmissionFabric::classify_quota_(const AdmissionDescriptor& d, const ResourceVector& demand,
-                                            ResourceVector& committed_remaining, std::string& what) const {
+                                            Nanoseconds duration, ResourceVector& committed_remaining, std::string& what) const {
     if (!quota_.present_) { committed_remaining = ResourceVector(); return ReasonCode::Admit; }
-    ResourceVector rem = quota_.remaining();
+    // What was admitted here after the snapshot was taken is not in its `used`.
+    ResourceVector admitted_since;
+    for (const auto& [id, r] : reservations_.reservations()) {
+        const bool active = r.status == ReservationStatus::Reserved || r.status == ReservationStatus::Committed;
+        if (active && r.created_at > quota_.timestamp) admitted_since = admitted_since.sat_add(r.demand);
+    }
+    ResourceVector rem = quota_.remaining().sat_sub(admitted_since);
     bool violate_resource = false;
     ResourceId limiting = ResourceId::AcceleratorMemory;
     for (std::size_t i = 0; i < kResourceCount; ++i) {
@@ -139,9 +183,20 @@ ReasonCode AdmissionFabric::classify_quota_(const AdmissionDescriptor& d, const 
         if (!quota_.constrained(id)) continue;
         if (demand.get(id) > rem.get(id)) { violate_resource = true; limiting = id; break; }
     }
-    TokenCount tokens = d.input_tokens + d.expected_output_tokens;
+    TokenCount tokens = d.input_tokens + (std::max)(d.expected_output_tokens, d.max_output_tokens);
     if (quota_.token_budget != 0 && tokens > quota_.token_budget) {
         what = "token_budget"; committed_remaining = rem; return ReasonCode::RejectQuota;
+    }
+    if (quota_.compute_time_allowance.count() > 0 && duration > quota_.compute_time_allowance) {
+        what = "compute_time_allowance"; committed_remaining = rem; return ReasonCode::RejectQuota;
+    }
+    if (quota_.max_concurrent_requests != 0 && active_reservation_count_() >= quota_.max_concurrent_requests) {
+        what = "max_concurrent_requests"; committed_remaining = rem; return ReasonCode::DeferQuota;
+    }
+    const std::uint64_t sequences = sat_add(reservations_.reserved().get(ResourceId::SequenceSlots),
+                                            reservations_.used().get(ResourceId::SequenceSlots));
+    if (quota_.max_sequences != 0 && sat_add(sequences, demand.get(ResourceId::SequenceSlots)) > quota_.max_sequences) {
+        what = "max_sequences"; committed_remaining = rem; return ReasonCode::DeferQuota;
     }
     if (violate_resource) {
         what = std::string(resource_name(limiting)); committed_remaining = rem; return ReasonCode::DeferQuota;
@@ -152,7 +207,7 @@ ReasonCode AdmissionFabric::classify_quota_(const AdmissionDescriptor& d, const 
 
 SloFeasibility AdmissionFabric::evaluate_slo_(const AdmissionDescriptor& d, const DurationPrediction& dur) const {
     SloFeasibility s;
-    s.predicted_execution_duration = dur.expected;
+    s.predicted_execution_duration = dur.prefill + dur.decode;   // the transfer is its own part of the total
     s.predicted_transfer_delay = dur.transfer;
     s.predicted_reservation_delay = Milliseconds(1);
     auto pressure = snapshot_.pressure[static_cast<std::size_t>(ResourceId::AcceleratorMemory)];
@@ -165,14 +220,20 @@ SloFeasibility AdmissionFabric::evaluate_slo_(const AdmissionDescriptor& d, cons
     }
     s.uncertainty = 1.0 - std::clamp(dur.confidence, 0.0, 1.0);
     auto total = s.predicted_total();
-    if (!d.deadline.has_value()) {
+    // The tighter one of the deadline and the requested SLO (in seconds).
+    std::optional<Nanoseconds> obligation = d.deadline;
+    if (d.requested_slo.has_value()) {
+        const Nanoseconds target(static_cast<long long>((std::min)(*d.requested_slo, 2e9) * 1e9));
+        obligation = obligation.has_value() ? (std::min)(*obligation, target) : target;
+    }
+    if (!obligation.has_value()) {
         if (d.latency_class == LatencyClass::BestEffort) { s.verdict = SloVerdict::Feasible; }
         else if (d.latency_class == LatencyClass::FixedDeadline) { s.verdict = SloVerdict::Unknown; }
         else { s.verdict = SloVerdict::FeasibleWithRisk; }
         s.explanation = "no absolute deadline enforced";
         return s;
     }
-    auto budget = *d.deadline;
+    auto budget = *obligation;
     auto remaining = budget - total;
     s.deadline_remaining = remaining;
     if (remaining.count() <= 0) {
@@ -188,16 +249,36 @@ SloFeasibility AdmissionFabric::evaluate_slo_(const AdmissionDescriptor& d, cons
     return s;
 }
 
-Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d) {
+Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d, CoordinatorEpoch epoch) {
     metrics_.evaluations++;
+    AdmissionPolicy pol;
+    auto count_outcome = [&](const AdmissionDecision& dec) {
+        if (dec.is_admit()) metrics_.admissions++;
+        else if (dec.is_defer()) metrics_.deferrals++;
+        else metrics_.rejections++;
+        metrics_.count_reason(dec.reason);
+    };
     // Local helper to finalize a decision for a request (store + lifecycle).
-    auto emit = [&](RequestLifecycle to_life, AdmissionDecision& dec, bool admit_metric) {
+    auto emit = [&](RequestLifecycle to_life, AdmissionDecision& dec) {
+        dec.epoch = epoch;
         // A decision is recorded only on the request being decided by this call:
         // an id seen for the first time, or a record this call moved into
         // Evaluating. A request that is deferred, reserved, admitted or terminal
         // keeps its own decision and reservation binding; a duplicate or
         // malformed submission under its id is answered but never replaces them.
         auto existing = requests_.find(d.admission_request_id);
+        if (to_life == RequestLifecycle::Deferred) {
+            // Every earlier evaluation of a deferred request was a deferral.
+            if (existing != requests_.end() && existing->second.evaluation_count > pol.max_deferrals) {
+                dec.reason = ReasonCode::RejectExpired;
+                dec.outcome = primary_outcome_of(dec.reason);
+                dec.explanation = "deferral limit reached: " + dec.explanation;
+                dec.defer_hint.reset();
+                to_life = RequestLifecycle::Rejected;
+            } else if (dec.defer_hint.has_value()) {
+                dec.defer_hint->earliest_reevaluation = (std::max)(dec.defer_hint->earliest_reevaluation, pol.defer_min_backoff);
+            }
+        }
         if (existing == requests_.end() || existing->second.lifecycle == RequestLifecycle::Evaluating) {
             requests_[d.admission_request_id].last_decision = dec;
             // Guarantee the record is at least in Evaluating so the final
@@ -206,20 +287,29 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
             Status s2 = transition_(d.admission_request_id, RequestLifecycle::Evaluating, to_life, d);
             (void)s1; (void)s2;
         }
-        if (admit_metric) { metrics_.admissions++; }
-        metrics_.count_reason(dec.reason);
+        count_outcome(dec);
     };
 
     // 0. Reservations whose lifetime elapsed no longer hold capacity.
     expire_reservations_(SystemClock::now());
+    if (requests_.count(d.admission_request_id) == 0) {
+        drop_finished_requests_();
+        if (requests_.size() >= kMaxRequests) {
+            // Answered, but not recorded.
+            auto dec = build_decision_(d, ReasonCode::DeferCapacity);
+            dec.epoch = epoch;
+            dec.explanation = "too many unfinished requests";
+            count_outcome(dec);
+            return Result<AdmissionDecision>::ok(std::move(dec));
+        }
+    }
 
     // 1. Validate.
     Status v = d.validate();
     if (!v.ok()) {
         auto dec = build_decision_(d, ReasonCode::RejectMalformed);
         dec.explanation = v.message();
-        emit(RequestLifecycle::Rejected, dec, false);
-        metrics_.rejections++;
+        emit(RequestLifecycle::Rejected, dec);
         return Result<AdmissionDecision>::ok(std::move(dec));
     }
 
@@ -229,12 +319,26 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
         if (it != requests_.end() && it->second.lifecycle != RequestLifecycle::Proposed
             && it->second.lifecycle != RequestLifecycle::Deferred
             && it->second.lifecycle != RequestLifecycle::Evaluating) {
-            auto dec = build_decision_(d, ReasonCode::RejectMalformed);
+            auto dec = build_decision_(d, it->second.lifecycle == RequestLifecycle::Expired ? ReasonCode::RejectExpired
+                                                                                            : ReasonCode::RejectMalformed);
             dec.explanation = "duplicate admission request id (already " + std::string(lifecycle_name(it->second.lifecycle)) + ")";
-            emit(RequestLifecycle::Rejected, dec, false);
-            metrics_.rejections++;
+            emit(RequestLifecycle::Rejected, dec);
             return Result<AdmissionDecision>::ok(std::move(dec));
         }
+    }
+
+    // 1c. A deferred request may come back with another envelope (a deadline, fewer
+    //     tokens), but it stays the same request.
+    if (auto it = requests_.find(d.admission_request_id); it != requests_.end()) {
+        const AdmissionDescriptor& was = it->second.descriptor;
+        if (was.tenant_id != d.tenant_id || was.request_id != d.request_id || was.model_id != d.model_id
+            || was.model_revision != d.model_revision) {
+            auto dec = build_decision_(d, ReasonCode::RejectMalformed);
+            dec.explanation = "admission request id belongs to another request";
+            emit(RequestLifecycle::Rejected, dec);
+            return Result<AdmissionDecision>::ok(std::move(dec));
+        }
+        it->second.descriptor = d;
     }
 
     // 2. Lifecycle entry. A deferred request re-enters evaluation, so the
@@ -242,54 +346,48 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
     Status s0 = transition_(d.admission_request_id, RequestLifecycle::Proposed, RequestLifecycle::Evaluating, d);
     if (!s0.ok()) s0 = transition_(d.admission_request_id, RequestLifecycle::Deferred, RequestLifecycle::Evaluating, d);
     (void)s0;
+    requests_[d.admission_request_id].evaluation_count++;
 
     // 3. Policy.
     const AdmissionPolicy* base = policy_.latest();
     if (base == nullptr) {
         auto dec = build_decision_(d, ReasonCode::RejectPolicy);
         dec.explanation = "no policy installed";
-        emit(RequestLifecycle::Rejected, dec, false);
-        metrics_.rejections++;
+        emit(RequestLifecycle::Rejected, dec);
         return Result<AdmissionDecision>::ok(std::move(dec));
     }
-    AdmissionPolicy pol = policy_.effective(d, *base);
-    reservations_.set_overcommit_mode(pol.overcommit);
-    if (pol.overcommit == OvercommitMode::None) reservations_.set_overcommit_allowance(ResourceVector());
-    else reservations_.set_overcommit_allowance(pol.overcommit_allowance);
+    pol = policy_.effective(d, *base);
 
     // 4. Predict.
     auto mem = predictor_.predict_memory(d);
     auto dur = predictor_.predict_duration(d);
     auto demand = predictor_.predict_demand(d);
 
-    // 5. Capability.
-    if (classify_capability_(d) == ReasonCode::RejectCapability) {
-        auto dec = build_decision_(d, ReasonCode::RejectCapability);
-        dec.predicted_requirement = ResourceRequirement(demand);
-        dec.memory_prediction = mem; dec.duration_prediction = dur;
-        dec.explanation = "required capability not present on available capacity";
-        emit(RequestLifecycle::Rejected, dec, false);
-        metrics_.rejections++; metrics_.capability_failures++;
-        return Result<AdmissionDecision>::ok(std::move(dec));
-    }
+    // What this request may overcommit; afterwards the base policy applies again.
+    struct BaseOvercommit { AdmissionFabric& f; ~BaseOvercommit() { f.bind_base_overcommit_(); } } base_overcommit{*this};
+    const bool may_overcommit = pol.overcommit == OvercommitMode::Bounded
+        || (pol.overcommit == OvercommitMode::PredictionAware && mem.confidence >= pol.overcommit_confidence_min);
+    reservations_.set_overcommit_mode(pol.overcommit);
+    reservations_.set_overcommit_allowance(may_overcommit ? pol.overcommit_allowance : ResourceVector());
 
-    // 6. Snapshot staleness / availability.
+    // 5. Snapshot staleness / availability.
     if (has_snapshot_) {
         auto now = SystemClock::now();
-        if (snapshot_.is_stale_as_of(now, pol.max_snapshot_age) && !pol.accept_stale_snapshot) {
+        const bool stale = snapshot_.is_stale_as_of(now, pol.max_snapshot_age)
+            || std::find(snapshot_.provenance.begin(), snapshot_.provenance.end(), Provenance::Stale) != snapshot_.provenance.end();
+        if (stale && !pol.accept_stale_snapshot) {
             auto dec = build_decision_(d, ReasonCode::RejectStale);
             dec.predicted_requirement = ResourceRequirement(demand);
             dec.explanation = "resource snapshot is stale beyond policy tolerance";
-            emit(RequestLifecycle::Rejected, dec, false);
-            metrics_.rejections++; metrics_.stale_authority_rejections++;
+            emit(RequestLifecycle::Rejected, dec);
+            metrics_.stale_authority_rejections++;
             return Result<AdmissionDecision>::ok(std::move(dec));
         }
-        if (snapshot_.has_unavailable_dimension()) {
+        if (snapshot_.has_unavailable_dimension() || !snapshot_.healthy) {
             auto dec = build_decision_(d, ReasonCode::DeferCapacity);
             dec.predicted_requirement = ResourceRequirement(demand);
-            dec.explanation = "some capacity dimension unavailable; deferring";
-            emit(RequestLifecycle::Deferred, dec, false);
-            metrics_.deferrals++;
+            dec.explanation = snapshot_.healthy ? "some capacity dimension unavailable; deferring" : "device is not healthy; deferring";
+            emit(RequestLifecycle::Deferred, dec);
             return Result<AdmissionDecision>::ok(std::move(dec));
         }
     } else {
@@ -297,10 +395,20 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
             auto dec = build_decision_(d, ReasonCode::DeferCapacity);
             dec.predicted_requirement = ResourceRequirement(demand);
             dec.explanation = "no capacity snapshot; deferring until capacity known";
-            emit(RequestLifecycle::Deferred, dec, false);
-            metrics_.deferrals++;
+            emit(RequestLifecycle::Deferred, dec);
             return Result<AdmissionDecision>::ok(std::move(dec));
         }
+    }
+
+    // 6. Capability, judged only on capacity that is known.
+    if (classify_capability_(d) == ReasonCode::RejectCapability) {
+        auto dec = build_decision_(d, ReasonCode::RejectCapability);
+        dec.predicted_requirement = ResourceRequirement(demand);
+        dec.memory_prediction = mem; dec.duration_prediction = dur;
+        dec.explanation = "required capability not present on available capacity";
+        emit(RequestLifecycle::Rejected, dec);
+        metrics_.capability_failures++;
+        return Result<AdmissionDecision>::ok(std::move(dec));
     }
 
     // 7. Quota. A quota snapshot its authority marked stale is not reused as
@@ -312,22 +420,22 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
         dec.quota.passed = false; dec.quota.limiting_name = "stale_quota_snapshot";
         dec.explanation = "quota snapshot is stale and policy fails closed";
         dec.defer_hint = DeferHint{ReasonCode::DeferQuota, Seconds(5), "", "fresh quota snapshot", "refresh the quota snapshot then retry"};
-        emit(RequestLifecycle::Deferred, dec, false);
-        metrics_.deferrals++; metrics_.quota_failures++;
+        emit(RequestLifecycle::Deferred, dec);
+        metrics_.quota_failures++;
         return Result<AdmissionDecision>::ok(std::move(dec));
     }
     QuotaEvaluation qe;
     std::string quota_what;
     ResourceVector committed_remaining;
-    ReasonCode qc = classify_quota_(d, demand, committed_remaining, quota_what);
+    ReasonCode qc = classify_quota_(d, demand, dur.expected, committed_remaining, quota_what);
     if (qc == ReasonCode::RejectQuota) {
         auto dec = build_decision_(d, qc);
         dec.predicted_requirement = ResourceRequirement(demand);
         dec.memory_prediction = mem; dec.duration_prediction = dur;
-        dec.quota = qe; dec.quota.passed = false; dec.quota.limiting_name = quota_what; dec.quota.token_violation = true;
+        dec.quota = qe; dec.quota.passed = false; dec.quota.limiting_name = quota_what; dec.quota.token_violation = quota_what == "token_budget";
         dec.explanation = "request violates hard quota limit: " + quota_what;
-        emit(RequestLifecycle::Rejected, dec, false);
-        metrics_.rejections++; metrics_.quota_failures++;
+        emit(RequestLifecycle::Rejected, dec);
+        metrics_.quota_failures++;
         return Result<AdmissionDecision>::ok(std::move(dec));
     }
     if (qc == ReasonCode::DeferQuota) {
@@ -337,8 +445,8 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
         dec.quota = qe; dec.quota.passed = false; dec.quota.limiting_name = quota_what;
         dec.explanation = "quota headroom insufficient for: " + quota_what;
         dec.defer_hint = DeferHint{qc, Seconds(5), "quota " + quota_what + " headroom", "", "release quota capacity then retry"};
-        emit(RequestLifecycle::Deferred, dec, false);
-        metrics_.deferrals++; metrics_.quota_failures++;
+        emit(RequestLifecycle::Deferred, dec);
+        metrics_.quota_failures++;
         return Result<AdmissionDecision>::ok(std::move(dec));
     }
     qe.passed = true;
@@ -350,8 +458,8 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
         dec.predicted_requirement = ResourceRequirement(demand);
         dec.duration_prediction = dur; dec.slo = slo;
         dec.explanation = "SLO infeasible: " + slo.explanation;
-        emit(RequestLifecycle::Rejected, dec, false);
-        metrics_.rejections++; metrics_.slo_infeasibility++;
+        emit(RequestLifecycle::Rejected, dec);
+        metrics_.slo_infeasibility++;
         return Result<AdmissionDecision>::ok(std::move(dec));
     }
     if (slo.verdict == SloVerdict::Unknown) {
@@ -360,8 +468,17 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
         dec.duration_prediction = dur; dec.slo = slo;
         dec.explanation = "SLO unknown for fixed-deadline class without budget; deferring";
         dec.defer_hint = DeferHint{ReasonCode::DeferSlo, Milliseconds(100), "", "", "supply a deadline budget"};
-        emit(RequestLifecycle::Deferred, dec, false);
-        metrics_.deferrals++;
+        emit(RequestLifecycle::Deferred, dec);
+        return Result<AdmissionDecision>::ok(std::move(dec));
+    }
+
+    if (slo.verdict == SloVerdict::FeasibleWithRisk && !pol.admit_slo_feasible_with_risk) {
+        auto dec = build_decision_(d, ReasonCode::DeferSlo);
+        dec.predicted_requirement = ResourceRequirement(demand);
+        dec.duration_prediction = dur; dec.slo = slo;
+        dec.explanation = "SLO feasible only with risk, which the policy does not admit: " + slo.explanation;
+        dec.defer_hint = DeferHint{ReasonCode::DeferSlo, Milliseconds(100), "", "", "supply a longer deadline"};
+        emit(RequestLifecycle::Deferred, dec);
         return Result<AdmissionDecision>::ok(std::move(dec));
     }
 
@@ -387,7 +504,9 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
         capacity_fraction = static_cast<double>(demand.get(ResourceId::AcceleratorMemory))
             / static_cast<double>(avail.get(ResourceId::AcceleratorMemory));
     }
-    bool large_starving = fairness_.starvation_age(d.tenant_id).count() > 10e9;
+    const RequestRecord& self = requests_[d.admission_request_id];
+    bool large_starving = SystemClock::now() - self.created_at > Seconds(10)
+        || fairness_.starvation_age(d.tenant_id) > Seconds(10);
     bool defer_for_fairness = fairness_.should_defer_large(d, pol, pending_small, capacity_fraction, large_starving);
 
     if (!fits) {
@@ -401,8 +520,7 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
         }
         dec.explanation = "insufficient headroom (limiting: " + (limited.empty() ? std::string("capacity") : limited) + ")";
         dec.defer_hint = DeferHint{ReasonCode::DeferCapacity, Seconds(3), "[" + (limited.empty() ? std::string("capacity") : limited) + "] +headroom", "", "wait or release capacity"};
-        emit(RequestLifecycle::Deferred, dec, false);
-        metrics_.deferrals++;
+        emit(RequestLifecycle::Deferred, dec);
         return Result<AdmissionDecision>::ok(std::move(dec));
     }
     if (defer_for_fairness) {
@@ -411,22 +529,20 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
         dec.memory_prediction = mem; dec.duration_prediction = dur; dec.slo = slo;
         dec.explanation = "deferred by fairness to protect smaller pending requests";
         dec.defer_hint = DeferHint{ReasonCode::DeferCapacity, Milliseconds(50), "", "", "smaller requests ahead"};
-        emit(RequestLifecycle::Deferred, dec, false);
-        metrics_.deferrals++;
+        emit(RequestLifecycle::Deferred, dec);
         return Result<AdmissionDecision>::ok(std::move(dec));
     }
 
     // 10. Atomic reservation.
     ReservationId rid = next_reservation_id_();
-    auto rr = reservations_.reserve(rid, d.tenant_id, demand, pol.max_reservation_lifetime);
+    auto rr = reservations_.reserve(rid, d.tenant_id, demand, (std::min)(pol.max_reservation_lifetime, d.admission_ttl));
     if (!rr.has_value()) {
         auto dec = build_decision_(d, ReasonCode::DeferCapacity);
         dec.predicted_requirement = ResourceRequirement(demand);
         dec.memory_prediction = mem; dec.duration_prediction = dur; dec.slo = slo;
         dec.explanation = std::string("reservation failed: ") + rr.error().message();
         dec.defer_hint = DeferHint{ReasonCode::DeferCapacity, Seconds(3), "", "", rr.error().message()};
-        emit(RequestLifecycle::Deferred, dec, false);
-        metrics_.deferrals++;
+        emit(RequestLifecycle::Deferred, dec);
         return Result<AdmissionDecision>::ok(std::move(dec));
     }
 
@@ -436,6 +552,7 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
     dec.predicted_requirement = ResourceRequirement(demand);
     dec.memory_prediction = mem; dec.duration_prediction = dur; dec.slo = slo; dec.quota = qe;
     dec.reservation_id = rid;
+    dec.expires_at = reservations_.find(rid)->expires_at;
     dec.admission_generation = gen;
     dec.confidence = mem.confidence;
     bool risky = (mem.confidence < pol.min_predictor_confidence) || slo.verdict == SloVerdict::FeasibleWithRisk;
@@ -443,12 +560,13 @@ Result<AdmissionDecision> AdmissionFabric::evaluate(const AdmissionDescriptor& d
     dec.outcome = primary_outcome_of(dec.reason);
     dec.explanation = risky ? "admitted with reservation; confidence/SLO margin below strict threshold"
                             : "admitted with reservation; capacity, quota and SLO all feasible";
-    emit(RequestLifecycle::Reserved, dec, true);
+    emit(RequestLifecycle::Reserved, dec);
     metrics_.active_reservations = active_reservation_count_();
     return Result<AdmissionDecision>::ok(std::move(dec));
 }
 
-Status AdmissionFabric::commit_admission(const AdmissionRequestId& request_id, const AdmissionGeneration& generation) {
+Status AdmissionFabric::commit_admission(const AdmissionRequestId& request_id, const AdmissionGeneration& generation,
+                                         CoordinatorEpoch epoch) {
     auto it = requests_.find(request_id);
     if (it == requests_.end()) return Status::failure(ErrorCode::StaleAdmissionGeneration, "unknown request id");
     auto& rec = it->second;
@@ -456,6 +574,8 @@ Status AdmissionFabric::commit_admission(const AdmissionRequestId& request_id, c
     auto& dec = *rec.last_decision;
     if (dec.admission_generation != generation)
         return Status::failure(ErrorCode::StaleAdmissionGeneration, "stale admission generation");
+    if (dec.epoch != epoch)
+        return Status::failure(ErrorCode::StaleEpoch, "decided under another coordinator epoch");
     if (!rec.last_decision->reservation_id.has_value())
         return Status::failure(ErrorCode::AdmissionWithoutReservation, "decision has no reservation");
     Status s = reservations_.commit(*rec.last_decision->reservation_id, request_id, generation);
@@ -502,6 +622,7 @@ Status AdmissionFabric::cancel_request(const AdmissionRequestId& request_id) {
             if (rec.last_decision.has_value() && rec.last_decision->reservation_id.has_value())
                 { Status r = reservations_.rollback(*rec.last_decision->reservation_id); (void)r; }
             rec.lifecycle = RequestLifecycle::Cancelled; rec.updated_at = SystemClock::now();
+            metrics_.active_reservations = active_reservation_count_();
             return Status::success();
         case RequestLifecycle::Admitted:
             return Status::failure(ErrorCode::OperationNotPermitted, "admitted request must be released, not cancelled");
@@ -574,10 +695,19 @@ Status AdmissionFabric::save_state(ByteWriter& w) const {
 }
 
 Status AdmissionFabric::restore_state(ByteReader& r) {
-    // Clear existing runtime state (fresh recovery target).
-    std::map<AdmissionRequestId, RequestRecord> empty_requests;
-    requests_.swap(empty_requests);
+    // The state takes over only when all of it is valid; after a failure this
+    // engine is what it was.
+    AdmissionFabric next;
+    next.predictor_ = predictor_;
+    next.fairness_ = fairness_;
+    next.metrics_ = metrics_;
+    Status s = next.load_state_(r);
+    if (!s.ok()) return s;
+    *this = std::move(next);
+    return Status::success();
+}
 
+Status AdmissionFabric::load_state_(ByteReader& r) {
     // Policy library.
     std::uint32_t n = r.u32();
     if (n > PolicyEngine::kMaxGenerations) return Status::failure(ErrorCode::PersistenceInvalidCount, "policy count");
@@ -595,7 +725,7 @@ Status AdmissionFabric::restore_state(ByteReader& r) {
         PredictionProfile p;
         Status s = decode_prediction_profile(r, p);
         if (!s.ok()) return s;
-        predictor_.register_profile(p);
+        if (!predictor_.register_profile(p)) return Status::failure(ErrorCode::PersistenceCorrupt, "invalid prediction profile");
     }
     // Reservations.
     n = r.u32();
@@ -663,12 +793,28 @@ Status AdmissionFabric::restore_state(ByteReader& r) {
         set_snapshot(s);
     }
     // Rebind reservation overcommit from the latest policy.
-    if (const AdmissionPolicy* p = policy_.latest()) {
-        reservations_.set_overcommit_mode(p->overcommit);
-        if (p->overcommit == OvercommitMode::None) reservations_.set_overcommit_allowance(ResourceVector());
-        else reservations_.set_overcommit_allowance(p->overcommit_allowance);
+    bind_base_overcommit_();
+    if (!r.ok()) return Status::failure(ErrorCode::PersistenceCorrupt, r.error());
+
+    // Ids are issued from the counters, so every id in use is below them.
+    for (const auto& [id, res_] : reservations_.reservations()) {
+        if (id.value() >= reservation_counter_)
+            return Status::failure(ErrorCode::PersistenceInconsistentAccounting, "reservation id ahead of its counter");
     }
-    return r.ok() ? Status::success() : Status::failure(ErrorCode::PersistenceCorrupt, r.error());
+    // A request holds capacity exactly when its reservation does.
+    for (const auto& [id, rec] : requests_) {
+        if (rec.last_decision.has_value() && rec.last_decision->admission_generation >= admission_generation_)
+            return Status::failure(ErrorCode::PersistenceInconsistentAccounting, "admission generation ahead of its counter");
+        if (rec.lifecycle != RequestLifecycle::Reserved && rec.lifecycle != RequestLifecycle::Admitted) continue;
+        const ResourceReservation* held = rec.last_decision.has_value() && rec.last_decision->reservation_id.has_value()
+            ? reservations_.find(*rec.last_decision->reservation_id) : nullptr;
+        const ReservationStatus expected = rec.lifecycle == RequestLifecycle::Reserved ? ReservationStatus::Reserved
+                                                                                       : ReservationStatus::Committed;
+        if (held == nullptr || held->status != expected)
+            return Status::failure(ErrorCode::PersistenceInconsistentAccounting, "request without its reservation");
+    }
+    metrics_.active_reservations = active_reservation_count_();
+    return Status::success();
 }
 
 } // namespace admission_fabric

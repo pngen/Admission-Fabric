@@ -99,11 +99,15 @@ public:
             return Status::failure(ErrorCode::PolicyValidationError, "max_reservation_lifetime non-positive");
         if (p.default_admission_ttl.count() <= 0)
             return Status::failure(ErrorCode::PolicyValidationError, "default_admission_ttl non-positive");
+        if (p.defer_max_wait.count() < 0 || p.defer_min_backoff.count() < 0)
+            return Status::failure(ErrorCode::PolicyValidationError, "negative deferral time");
         if (p.max_deferrals > 1024)
             return Status::failure(ErrorCode::PolicyValidationError, "max_deferrals absurd");
         for (const auto& o : p.overrides) {
             if (o.safety_headroom_ratio.has_value() && !(*o.safety_headroom_ratio >= 0.0 && *o.safety_headroom_ratio < 1.0))
                 return Status::failure(ErrorCode::PolicyValidationError, "override safety_headroom_ratio out of range");
+            if (o.min_predictor_confidence.has_value() && !(*o.min_predictor_confidence >= 0.0 && *o.min_predictor_confidence <= 1.0))
+                return Status::failure(ErrorCode::PolicyValidationError, "override min_predictor_confidence out of range");
         }
         return Status::success();
     }

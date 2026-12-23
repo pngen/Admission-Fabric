@@ -42,7 +42,7 @@ public:
     // One-time Winsock initialization (idempotent).
     static Status ensure_winsock();
 
-    [[nodiscard]] bool valid() const { return sock_ != nullptr; }
+    [[nodiscard]] bool valid() const { return sock_ != nullptr && socket_value() != ~std::uintptr_t{0}; }
     [[nodiscard]] bool is_listener() const { return listener_; }
     void close();
     // Makes a send or receive that another thread has blocked on this socket
@@ -53,6 +53,9 @@ public:
     [[nodiscard]] Status connect(const std::string& host, std::uint16_t port);
     [[nodiscard]] Status bind_listen(const std::string& host, std::uint16_t port);
     [[nodiscard]] Status accept(NetSocket& out) const;
+    // True as soon as a connection waits to be accepted, false after
+    // `milliseconds` without one.
+    [[nodiscard]] bool wait_connection(int milliseconds) const;
     [[nodiscard]] std::uint16_t local_port() const;
 
     // Complete send: may loop. Returns false on closed/rejected socket.

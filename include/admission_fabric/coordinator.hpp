@@ -10,6 +10,8 @@
 // admit work.
 
 #include <atomic>
+#include <condition_variable>
+#include <cstddef>
 #include <list>
 #include <map>
 #include <memory>
@@ -57,6 +59,7 @@ private:
         NetSocket* sock{nullptr};
         bool registered{false};
         bool alive{false};
+        bool has_snapshot{false};
         std::uint64_t capacity_generation{0};
     };
 
@@ -64,6 +67,9 @@ private:
     // thread-safe, so every engine operation of a connection thread runs under
     // engine_mu_; the agent table, each agent's snapshot and the epoch are
     // guarded by mu_. The two locks are never held together.
+    static constexpr std::size_t kMaxConnections = 1024;
+    static constexpr std::size_t kMaxAgents = 1024;
+
     AdmissionFabric engine_;
     std::mutex engine_mu_;
     NetSocket listener_;
@@ -84,7 +90,15 @@ private:
     std::mutex conn_mu_;
     std::list<ConnThread> conn_threads_;
     std::vector<NetSocket*> live_conns_;
-    bool stopping_{false};
+    std::atomic<bool> stopping_{false};
+    // Threads that use listener_ in run() or accept_and_handle_once(). stop()
+    // closes it only when there are none.
+    int accepting_{0};
+    std::condition_variable accepting_done_;
+
+    // Waits for the next connection. False once stop() was called or the
+    // listener is unusable.
+    [[nodiscard]] bool next_connection(NetSocket& conn, Status& error);
 
     // Serves one connection to its end on the calling thread.
     void serve(NetSocket& conn);

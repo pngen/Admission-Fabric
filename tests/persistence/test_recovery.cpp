@@ -6,7 +6,9 @@
 #include "admission_fabric/resource.hpp"
 
 #include <filesystem>
+#include <atomic>
 #include <fstream>
+#include <thread>
 
 using namespace admission_fabric;
 
@@ -200,6 +202,67 @@ AF_TEST(persistence_recovered_policies_keep_their_generations) {
     const AdmissionPolicy* first = g.policies().by_generation(PolicyGeneration(1));
     AF_CHECK(first != nullptr && first->name == "recovery");
     std::filesystem::remove(p);
+}
+
+// Regression: state that turns out to be invalid leaves the engine as it was.
+AF_TEST(failed_recovery_changes_nothing) {
+    AdmissionFabric f;
+    setup(f);
+    AF_CHECK(f.evaluate(desc(AdmissionRequestId(1))).value().is_admit());
+    StateStore store;
+    PersistenceConfig cfg;
+    std::vector<std::uint8_t> whole;
+    AF_CHECK(store.build_payload(f, whole, cfg).ok());
+    std::vector<std::uint8_t> body;
+    std::string err;
+    AF_CHECK(ByteReader::parse_frame(whole, cfg.magic, cfg.version, body, err));
+    body.push_back(0);   // bytes after a complete state
+    const std::vector<std::uint8_t> longer = ByteWriter::frame(cfg.magic, cfg.version, body);
+
+    AdmissionFabric g;
+    setup(g);
+    AF_CHECK(g.evaluate(desc(AdmissionRequestId(2))).value().is_admit());
+    AF_CHECK(!store.apply_payload(g, longer, cfg).ok());
+    AF_CHECK(g.request(AdmissionRequestId(1)) == nullptr);
+    AF_CHECK(g.request(AdmissionRequestId(2)) != nullptr);
+    AF_CHECK(!g.reservations().reserved().is_zero());
+    body.resize(body.size() / 2);
+    AF_CHECK(!store.apply_payload(g, ByteWriter::frame(cfg.magic, cfg.version, body), cfg).ok());
+    AF_CHECK(g.request(AdmissionRequestId(2)) != nullptr);
+}
+
+// Regression: saves and loads of one file at the same time always succeed with
+// a whole state, and no temporary file is left behind.
+AF_TEST(concurrent_saves_and_loads_see_whole_states) {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "af_state_concurrent";
+    std::filesystem::remove_all(dir);
+    AdmissionFabric f;
+    setup(f);
+    AF_CHECK(f.evaluate(desc(AdmissionRequestId(1))).value().is_admit());
+    PersistenceConfig cfg;
+    cfg.path = dir / "state.bin";
+    AF_CHECK(StateStore().save(cfg, f).ok());
+    std::atomic<int> bad{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t] {
+            StateStore store;
+            for (int i = 0; i < 50; ++i) {
+                if (t % 2 == 0) {
+                    if (!store.save(cfg, f).ok()) ++bad;
+                } else {
+                    AdmissionFabric g;
+                    if (!store.load(cfg, g).ok() || g.request(AdmissionRequestId(1)) == nullptr) ++bad;
+                }
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    AF_CHECK(bad.load() == 0);
+    std::size_t files = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) { (void)entry; ++files; }
+    AF_CHECK(files == 1);
+    std::filesystem::remove_all(dir);
 }
 
 AF_TEST_MAIN("admission-fabric-recovery");

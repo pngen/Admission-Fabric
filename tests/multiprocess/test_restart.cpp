@@ -402,4 +402,119 @@ AF_TEST(stop_ends_every_live_connection) {
     AF_CHECK(c.engine().request_count() == requests_at_stop);
 }
 
+static AdmissionDecision ask(Client& client, std::uint64_t id, bool& ok) {
+    ByteWriter w;
+    encode_evaluate_request(w, mkdesc(AdmissionRequestId(id), TenantId(1)));
+    std::vector<std::uint8_t> out;
+    AdmissionDecision dec;
+    std::int32_t ec = -1;
+    ok = client.request(WireType::EvaluateRequest, w.data(), WireType::EvaluateResponse, out).ok();
+    ByteReader r(out);
+    ok = ok && decode_evaluate_response(r, dec, ec).ok() && ec == 0;
+    return dec;
+}
+
+// Regression: an address that cannot be read is an error and not "every
+// interface", and a port in use cannot be taken over.
+AF_TEST(bind_uses_only_the_address_it_was_given) {
+    Coordinator c;
+    AF_CHECK(!c.bind("not-an-address", 0).ok());
+    AF_CHECK(c.bind("localhost", 0).ok());
+    Coordinator second;
+    AF_CHECK(!second.bind("127.0.0.1", c.port()).ok());
+    AF_CHECK(!Client().connect(0).ok());
+}
+
+// Regression: capacity decided on before an agent was lost cannot be committed
+// afterwards; connections that go away do not end the coordinator.
+AF_TEST(agent_loss_voids_uncommitted_decisions) {
+    Coordinator c;
+    AF_CHECK(c.bind("127.0.0.1", 0).ok());
+    AdmissionPolicy pol;
+    pol.name = "mp";
+    pol.max_snapshot_age = Seconds(30);
+    AF_CHECK(c.engine().install_policy(pol).ok());
+    std::thread coord([&] { Status s = c.run(); (void)s; });
+    for (int i = 0; i < 20; ++i) { Client gone; AF_CHECK(gone.connect(c.port()).ok()); }
+
+    // An agent that has not reported yet, or that is unhealthy, takes no work.
+    Agent a(AgentId(1), AgentBootId(100), mp_caps(), mp_inventory(), "cuda", 0);
+    AF_CHECK(a.connect("127.0.0.1", c.port()).ok());
+    AF_CHECK(a.register_self().ok());
+    Client client;
+    AF_CHECK(client.connect(c.port()).ok());
+    bool ok = false;
+    AF_CHECK(ask(client, 1, ok).is_defer() && ok);
+    ResourceSnapshot sick = mk_snap(AgentId(1), AgentBootId(100), 1, ByteCount{6} << 30);
+    sick.healthy = false;
+    AF_CHECK(a.send_capacity(sick).ok());
+    AF_CHECK(ask(client, 2, ok).is_defer() && ok);
+
+    AF_CHECK(a.send_capacity(mk_snap(AgentId(1), AgentBootId(100), 2, ByteCount{6} << 30)).ok());
+    const AdmissionDecision dec = ask(client, 3, ok);
+    AF_CHECK(ok && dec.is_admit());
+    const CoordinatorEpoch before = c.epoch();
+    a.stop();
+    while (c.epoch() == before) std::this_thread::yield();
+    ByteWriter w;
+    encode_commit_request(w, AdmissionRequestId(3), dec.admission_generation);
+    std::vector<std::uint8_t> out;
+    AF_CHECK(client.request(WireType::CommitRequest, w.data(), WireType::CommitResponse, out).ok());
+    ByteReader r(out);
+    AF_CHECK(r.i32() == static_cast<std::int32_t>(ErrorCode::StaleEpoch));
+
+    // The same boot comes back: its old generations are still old.
+    Agent back(AgentId(1), AgentBootId(100), mp_caps(), mp_inventory(), "cuda", 0);
+    AF_CHECK(back.connect("127.0.0.1", c.port()).ok());
+    AF_CHECK(back.register_self().ok());
+    AF_CHECK(back.send_capacity(mk_snap(AgentId(1), AgentBootId(100), 2, ByteCount{6} << 30)).code() == ErrorCode::StaleSnapshotGeneration);
+    AF_CHECK(back.send_capacity(mk_snap(AgentId(1), AgentBootId(100), 3, ByteCount{6} << 30)).ok());
+    c.stop();
+    coord.join();
+}
+
+// Regression: an agent keeps its report current, also after the loss of another
+// agent has rolled the epoch.
+AF_TEST(agent_reports_continuously) {
+    Coordinator c;
+    AF_CHECK(c.bind("127.0.0.1", 0).ok());
+    AdmissionPolicy pol;
+    pol.name = "mp";
+    pol.max_snapshot_age = Seconds(5);
+    AF_CHECK(c.engine().install_policy(pol).ok());
+    std::thread coord([&] { Status s = c.run(); (void)s; });
+    Agent a(AgentId(1), AgentBootId(100), mp_caps(), mp_inventory(), "cuda", 0);
+    AF_CHECK(a.connect("127.0.0.1", c.port()).ok());
+    AF_CHECK(a.register_self().ok());
+    // The first report is already too old when it is made.
+    ResourceSnapshot snap = mk_snap(AgentId(1), AgentBootId(100), 1, ByteCount{6} << 30);
+    snap.timestamp -= Seconds(60);
+    AF_CHECK(a.send_capacity(snap).ok());
+    Client client;
+    AF_CHECK(client.connect(c.port()).ok());
+    bool ok = false;
+    AF_CHECK(ask(client, 1, ok).reason == ReasonCode::RejectStale);
+
+    {
+        Agent other(AgentId(2), AgentBootId(200), mp_caps(), mp_inventory(), "cuda", 0);
+        AF_CHECK(other.connect("127.0.0.1", c.port()).ok());
+        AF_CHECK(other.register_self().ok());
+        const CoordinatorEpoch before = c.epoch();
+        other.stop();
+        while (c.epoch() == before) std::this_thread::yield();
+    }
+    snap.generation = snap.generation.next();
+    std::atomic<bool> clean{false};
+    std::thread reporting([&] { clean = a.run_reporting(snap, Milliseconds(1)).ok(); });
+    AdmissionDecision dec;
+    std::uint64_t id = 2;
+    do { dec = ask(client, id++, ok); } while (ok && dec.reason == ReasonCode::RejectStale);
+    AF_CHECK(ok && dec.is_admit());
+    a.stop();
+    reporting.join();
+    AF_CHECK(clean.load());
+    c.stop();
+    coord.join();
+}
+
 AF_TEST_MAIN("admission-fabric-restart");
